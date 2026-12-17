@@ -248,6 +248,11 @@ export class IngestPipeline {
     return this.sequencer.metrics();
   }
 
+  /** Shared sequencer instance so backfill jobs resolve the same active gaps. */
+  getSequencer(): IngestSequencer {
+    return this.sequencer;
+  }
+
   private stopRequested = false;
 
   /**

@@ -6,6 +6,13 @@ import { StreamStore } from "./store.js";
 import { getGlobalRpcManager } from "./rpc-manager.js";
 import type { EndpointHealth, RateBudgetSnapshot } from "./rpc-manager.js";
 import { IngestPipeline, type EventsPage, type TickReport } from "./ingest/pipeline.js";
+import {
+  BackfillConflictError,
+  BackfillManager,
+  BackfillValidationError,
+  DEFAULT_BACKFILL_MAX_HISTORY,
+  DEFAULT_BACKFILL_MAX_RANGE_LEDGERS,
+} from "./ingest/backfill.js";
 import type { SequencerMetrics } from "./ingest/sequencer.js";
 import { WebhookDispatcher } from "./webhooks/dispatcher.js";
 import type { WebhookEndpoint } from "./webhooks/types.js";
@@ -351,7 +358,8 @@ export function createApp(
   analyticsApi?: AnalyticsApiConfig,
   apiKeysApi?: ApiKeysApiConfig,
   auditExport?: AuditExportConfig,
-  payslipApi?: PayslipApiConfig
+  payslipApi?: PayslipApiConfig,
+  backfillManager?: BackfillManager
 ): express.Express {
   // Before the upstream transports were added, slots 8–10 held the webhook,
   // anomaly and analytics configs. Recognise those shapes while retaining the
@@ -617,6 +625,61 @@ export function createApp(
   app.get("/api/ingest/stats", (_req, res) => {
     const stats = ingestStats?.();
     return stats ? res.json(stats) : res.status(503).json({ error: "ingestion not running" });
+  });
+
+  // Resumable backfill progress API (issue #892): start bounded ledger-range
+  // backfills, poll progress/ETA/gaps, list bounded history, and cancel.
+  app.post("/api/ingest/backfill", async (req, res) => {
+    if (!backfillManager) {
+      return res.status(503).json({ error: "backfill not configured" });
+    }
+    const body = req.body ?? {};
+    const fromLedger = Number(body.fromLedger);
+    const toLedger = Number(body.toLedger);
+    const tenantId = typeof body.tenantId === "string" ? body.tenantId : undefined;
+    try {
+      const status = await backfillManager.start({ fromLedger, toLedger, tenantId });
+      return res.status(202).json(status);
+    } catch (err) {
+      if (err instanceof BackfillValidationError) {
+        return res.status(400).json({ error: err.message, code: err.code });
+      }
+      if (err instanceof BackfillConflictError) {
+        return res.status(409).json({
+          error: err.message,
+          code: err.code,
+          conflictingJobId: err.conflictingJobId,
+        });
+      }
+      return res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get("/api/ingest/backfill", (req, res) => {
+    if (!backfillManager) {
+      return res.status(503).json({ error: "backfill not configured" });
+    }
+    const tenantId = typeof req.query.tenantId === "string" && req.query.tenantId.trim() !== ""
+      ? req.query.tenantId.trim()
+      : undefined;
+    const limit = parseLimit(req.query.limit, 50, 500);
+    return res.json({ jobs: backfillManager.listJobs({ tenantId, limit }) });
+  });
+
+  app.get("/api/ingest/backfill/:id", (req, res) => {
+    if (!backfillManager) {
+      return res.status(503).json({ error: "backfill not configured" });
+    }
+    const status = backfillManager.getStatus(routeId(req));
+    return status ? res.json(status) : res.status(404).json({ error: "backfill job not found" });
+  });
+
+  app.post("/api/ingest/backfill/:id/cancel", (req, res) => {
+    if (!backfillManager) {
+      return res.status(503).json({ error: "backfill not configured" });
+    }
+    const status = backfillManager.cancel(routeId(req));
+    return status ? res.json(status) : res.status(404).json({ error: "backfill job not found" });
   });
 
   // GET /streams?recipient=<address>
@@ -2228,6 +2291,26 @@ export async function run(): Promise<void> {
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   });
 
+  const backfillManager = new BackfillManager({
+    store,
+    source: {
+      getLatestLedger: () => manager.getLatestLedger(),
+      getEvents: (params) => manager.getEvents(params) as Promise<EventsPage>,
+      getRateBudget: () => manager.getRateBudget(),
+    },
+    decode: (event) => decodeEvent(event, { contractIds: governedContractIds }),
+    filters: [{ type: "contract", contractIds: governedContractIds, topics: topicFilters }],
+    sequencer: pipeline.getSequencer(),
+    onWindowComplete: (fromLedger, throughLedger) =>
+      store.noteGovernanceWindowComplete(fromLedger, throughLedger),
+    pageLimit: envInt("INGEST_PAGE_LIMIT", 1000),
+    windowLedgers: envInt("INGEST_WINDOW_LEDGERS", 20),
+    maxPagesPerWindow: envInt("INGEST_MAX_PAGES_PER_WINDOW", 8),
+    maxRangeLedgers: envInt("BACKFILL_MAX_RANGE_LEDGERS", DEFAULT_BACKFILL_MAX_RANGE_LEDGERS),
+    maxHistory: envInt("BACKFILL_MAX_HISTORY", DEFAULT_BACKFILL_MAX_HISTORY),
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  });
+
   const app = createApp(
     store,
     dispatcher,
@@ -2275,7 +2358,8 @@ export async function run(): Promise<void> {
         }
       : undefined,
     auditExport,
-    { networkPassphrase }
+    { networkPassphrase },
+    backfillManager
   );
   if (process.env.INDEXER_API_KEYS_ENABLED === "1" && !process.env.INDEXER_API_ADMIN_TOKEN?.trim()) {
     console.warn(
@@ -2328,6 +2412,7 @@ export async function run(): Promise<void> {
   }
 
   void pollSafely();
+  backfillManager.resumeActiveJobs();
   const pollTimer = setInterval(() => void pollSafely(), pollInterval);
 
   // SIGTERM/SIGINT: drain in-flight ingest and outbox dispatch, bounded by
@@ -2339,6 +2424,7 @@ export async function run(): Promise<void> {
       clearInterval(pollTimer);
       retentionScheduler.stop();
       warehouseScheduler?.stop();
+      void backfillManager.stop();
       analyticsRefresher.stop();
       server.close();
       // SSE streams never end on their own; without this `close()` would wait forever.
