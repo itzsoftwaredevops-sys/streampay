@@ -37,7 +37,12 @@ import {
   type ResolvedRetryPolicy,
   type SubmitRetryPolicy,
 } from "./retry.js";
-import { collectPages, type IndexRole } from "./pagination.js";
+import {
+  collectPages,
+  iterateRecipientStreams as iterateRecipientStreamsHelper,
+  type IndexRole,
+  type IterateRecipientStreamsOptions,
+} from "./pagination.js";
 import { sdkTelemetry } from "./telemetry.js";
 import { subscribeEvents as createEventSubscription, type SubscribeEventsOptions, type StreamFeedEvent } from "./subscription.js";
 
@@ -185,6 +190,17 @@ export class StreamPayClient extends StreamPayMethods {
   /** Every indexed stream id for `address`, following pages to exhaustion. */
   streamIds(role: IndexRole, address: string): Promise<bigint[]> {
     return collectPages((offset, limit) => this.streamIdsPage(role, address, offset, limit));
+  }
+
+  /**
+   * Async iterator over `recipient_streams` for `address`, deduplicating ids
+   * across advisory index shifts.
+   */
+  iterateRecipientStreams(
+    address: string,
+    options?: IterateRecipientStreamsOptions
+  ): AsyncGenerator<bigint, void, void> {
+    return iterateRecipientStreamsHelper(this, address, options);
   }
 
   /**

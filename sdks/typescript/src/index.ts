@@ -55,8 +55,19 @@ export type {
   RetryStage,
   SubmitRetryPolicy,
 } from "./retry.js";
-export { collectPages } from "./pagination.js";
-export type { IndexRole } from "./pagination.js";
+export {
+  MAX_CLAIM_ALL_CHUNK,
+  collectPages,
+  iterateRecipientStreams,
+  planClaimAll,
+} from "./pagination.js";
+export type {
+  DuplicateStreamPolicy,
+  IndexRole,
+  IterateRecipientStreamsOptions,
+  PlanClaimAllOptions,
+  RecipientStreamsPageSource,
+} from "./pagination.js";
 export {
   SDK_VERSION,
   Telemetry,
