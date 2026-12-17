@@ -69,6 +69,8 @@ The service indexes stream lifecycle, withdrawal, rate-change, ownership, refund
 | `WASM_PLUGIN_TIMEOUT_MS` | `500` | Per-invocation wall-clock budget for a WASM plugin transform, in milliseconds (max 5000). A plugin that exceeds it is killed and the subscription falls back to the raw stream |
 | `WASM_REDACTION_ENABLED` | unset (off) | Set to `1` to truncate full Stellar addresses in delivered event data to the 8-character prefix. Redaction runs after plugin transforms, never before |
 | `AUDIT_SIGNER_SECRET` | unset | Stellar secret key signing audit export manifests (`GET /api/audit/export`); falls back to `CHECKPOINT_SIGNER_SECRET`, and the route answers `503` with neither set. See [docs/AUDIT_EXPORT.md](../docs/AUDIT_EXPORT.md) |
+| `BACKFILL_MAX_RANGE_LEDGERS` | `100000` | Maximum ledger span allowed per `POST /api/ingest/backfill` request |
+| `BACKFILL_MAX_HISTORY` | `100` | Maximum number of terminal (`completed`, `failed`, `cancelled`) backfill jobs retained in SQLite |
 
 This table is the short version. [docs/INDEXER_OPERATIONS.md §1](../docs/INDEXER_OPERATIONS.md#1-configuration) explains each variable's behaviour, its validation, the ingest/RPC knobs read by the config code (`INGEST_*`, `RPC_MAX_RPS`, `RPC_URL_FALLBACK_n`), and deployment profiles.
 
@@ -237,6 +239,14 @@ Returns the latest indexed projection, or `404` if not found:
   "updatedAt": "2026-01-01T00:00:00Z"
 }
 ```
+
+### Resumable Backfill Progress API
+- `POST /api/ingest/backfill` — Start a bounded historical backfill for `{ "fromLedger": number, "toLedger": number, "tenantId"?: string }`. Validates `1 <= fromLedger <= toLedger <= latestLedger` and range span `<= BACKFILL_MAX_RANGE_LEDGERS` (`400` on invalid range). Enforces a global store-wide guard of one active backfill per overlapping ledger range across all tenants (`409` with `conflictingJobId` on overlap). Returns `202` with the job status.
+- `GET /api/ingest/backfill` — List active and recent terminal backfill jobs (bounded by `BACKFILL_MAX_HISTORY`), optionally filtered by `?tenantId=<id>&limit=<n>`.
+- `GET /api/ingest/backfill/:id` — Inspect job status: `range`, `watermark`, `completedLedgers`, `percent`, `rateLedgersPerSec`, `etaSeconds` (`null` until progress is recorded), `gapsRemaining`, `state` (`pending | running | paused | completed | failed | cancelled`), `error`, and event counts.
+- `POST /api/ingest/backfill/:id/cancel` — Stop an active backfill, preserve its final durable watermark, and release the range guard so the range can be re-run later.
+
+Progress checkpoints are persisted via `replay_checkpoints` with a range-scoped Merkle root over the committed `[fromLedger .. watermark]` event journal. On process restart, unfinished jobs automatically resume from their durable watermark safely alongside active live ingest without re-applying committed ledgers; if a persisted checkpoint's state root disagrees with the committed range on resume, the job fails loudly without modifying the store.
 
 ### Audit Log Export
 `GET /api/audit/export?fromLedger&toLedger&limit&cursor&format=json|csv|manifest`
