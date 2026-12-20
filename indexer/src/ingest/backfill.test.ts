@@ -143,10 +143,17 @@ async function httpRequest(
   method: string,
   urlPath: string,
   body?: unknown,
+  extraHeaders?: Record<string, string>,
 ): Promise<{ status: number; json: any }> {
   const addr = server.address();
   assert.ok(addr && typeof addr !== "string");
   const payload = body !== undefined ? JSON.stringify(body) : undefined;
+  const headers: Record<string, string | number> = {
+    ...(extraHeaders ?? {}),
+    ...(payload
+      ? { "content-type": "application/json", "content-length": Buffer.byteLength(payload) }
+      : {}),
+  };
   return new Promise((resolve, reject) => {
     const req = http.request(
       {
@@ -154,9 +161,7 @@ async function httpRequest(
         port: addr.port,
         path: urlPath,
         method,
-        headers: payload
-          ? { "content-type": "application/json", "content-length": Buffer.byteLength(payload) }
-          : {},
+        headers,
       },
       (res) => {
         let raw = "";
@@ -559,42 +564,65 @@ describe("BackfillManager & Progress API (#892)", () => {
       undefined,
       undefined,
       undefined,
-      undefined,
+      { enabled: true, adminToken: "backfill-admin-token" },
       undefined,
       undefined,
       manager,
     );
+    const { plaintext: operatorKey } = store.apiKeys.createKey(
+      {
+        tenantId: "ops-tenant",
+        name: "backfill-ops",
+        scopes: ["operator:admin"],
+      },
+      "test-admin",
+      Date.now(),
+    );
+    const authHeaders = { "x-api-key": operatorKey };
     const server = app.listen(0);
 
     try {
       // Invalid: from > to
-      const badOrder = await httpRequest(server, "POST", "/api/ingest/backfill", {
-        fromLedger: 150,
-        toLedger: 100,
-      });
+      const badOrder = await httpRequest(
+        server,
+        "POST",
+        "/api/ingest/backfill",
+        { fromLedger: 150, toLedger: 100 },
+        authHeaders,
+      );
       assert.equal(badOrder.status, 400);
       assert.equal(badOrder.json.code, "BACKFILL_INVALID_RANGE");
 
       // Invalid: future ledger (> 200)
-      const future = await httpRequest(server, "POST", "/api/ingest/backfill", {
-        fromLedger: 150,
-        toLedger: 250,
-      });
+      const future = await httpRequest(
+        server,
+        "POST",
+        "/api/ingest/backfill",
+        { fromLedger: 150, toLedger: 250 },
+        authHeaders,
+      );
       assert.equal(future.status, 400);
 
       // Invalid: oversized (> 100)
-      const oversized = await httpRequest(server, "POST", "/api/ingest/backfill", {
-        fromLedger: 1,
-        toLedger: 150,
-      });
+      const oversized = await httpRequest(
+        server,
+        "POST",
+        "/api/ingest/backfill",
+        { fromLedger: 1, toLedger: 150 },
+        authHeaders,
+      );
       assert.equal(oversized.status, 400);
 
       // Start valid job
-      const started = await httpRequest(server, "POST", "/api/ingest/backfill", {
-        fromLedger: 100,
-        toLedger: 159,
-      });
+      const started = await httpRequest(
+        server,
+        "POST",
+        "/api/ingest/backfill",
+        { fromLedger: 100, toLedger: 159 },
+        authHeaders,
+      );
       assert.equal(started.status, 202);
+      assert.equal(started.json.tenantId, "ops-tenant");
       const jobId = started.json.id as string;
       assert.ok(jobId);
 
@@ -602,15 +630,24 @@ describe("BackfillManager & Progress API (#892)", () => {
       await secondWindowStarted;
 
       // Overlapping start for same tenant -> 409
-      const overlap = await httpRequest(server, "POST", "/api/ingest/backfill", {
-        fromLedger: 140,
-        toLedger: 180,
-      });
+      const overlap = await httpRequest(
+        server,
+        "POST",
+        "/api/ingest/backfill",
+        { fromLedger: 140, toLedger: 180 },
+        authHeaders,
+      );
       assert.equal(overlap.status, 409);
       assert.equal(overlap.json.conflictingJobId, jobId);
 
       // Cancel mid-run
-      const cancelled = await httpRequest(server, "POST", `/api/ingest/backfill/${jobId}/cancel`);
+      const cancelled = await httpRequest(
+        server,
+        "POST",
+        `/api/ingest/backfill/${jobId}/cancel`,
+        undefined,
+        authHeaders,
+      );
       assert.equal(cancelled.status, 200);
       assert.equal(cancelled.json.state, "cancelled");
       assert.equal(cancelled.json.watermark, 119);
@@ -619,29 +656,241 @@ describe("BackfillManager & Progress API (#892)", () => {
       await manager.waitForJob(jobId);
 
       // GET status reflects cancelled with final watermark
-      const statusRes = await httpRequest(server, "GET", `/api/ingest/backfill/${jobId}`);
+      const statusRes = await httpRequest(
+        server,
+        "GET",
+        `/api/ingest/backfill/${jobId}`,
+        undefined,
+        authHeaders,
+      );
       assert.equal(statusRes.status, 200);
       assert.equal(statusRes.json.state, "cancelled");
       assert.equal(statusRes.json.watermark, 119);
 
       // Range can be re-run cleanly after cancel
-      const rerun = await httpRequest(server, "POST", "/api/ingest/backfill", {
-        fromLedger: 100,
-        toLedger: 159,
-      });
+      const rerun = await httpRequest(
+        server,
+        "POST",
+        "/api/ingest/backfill",
+        { fromLedger: 100, toLedger: 159 },
+        authHeaders,
+      );
       assert.equal(rerun.status, 202);
       const rerunDone = await manager.waitForJob(rerun.json.id as string);
       assert.equal(rerunDone?.state, "completed");
       assert.equal(rerunDone?.watermark, 159);
 
       // List jobs returns both
-      const listRes = await httpRequest(server, "GET", "/api/ingest/backfill");
+      const listRes = await httpRequest(
+        server,
+        "GET",
+        "/api/ingest/backfill",
+        undefined,
+        authHeaders,
+      );
       assert.equal(listRes.status, 200);
       assert.equal(listRes.json.jobs.length, 2);
 
       // Unknown job -> 404
-      const missing = await httpRequest(server, "GET", "/api/ingest/backfill/bf_doesnotexist");
+      const missing = await httpRequest(
+        server,
+        "GET",
+        "/api/ingest/backfill/bf_doesnotexist",
+        undefined,
+        authHeaders,
+      );
       assert.equal(missing.status, 404);
+    } finally {
+      server.close();
+      store.close();
+    }
+  });
+
+  it("enforces operator:admin auth, fail-closed mode, and tenant binding on backfill start/cancel routes", async () => {
+    // 1) Fail closed when API-key enforcement is not enabled.
+    const storeOff = new StreamStore(":memory:");
+    const managerOff = new BackfillManager({
+      store: storeOff,
+      source: new FakeBackfillRpc([], 200),
+      decode: fakeDecode,
+      filters: [],
+      windowLedgers: 20,
+    });
+    const appOff = createApp(
+      storeOff,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      managerOff,
+    );
+    const serverOff = appOff.listen(0);
+    try {
+      const startOff = await httpRequest(serverOff, "POST", "/api/ingest/backfill", {
+        fromLedger: 10,
+        toLedger: 20,
+      });
+      assert.equal(startOff.status, 403);
+      assert.equal(startOff.json.code, "backfill_auth_not_configured");
+
+      const cancelOff = await httpRequest(serverOff, "POST", "/api/ingest/backfill/bf_any/cancel");
+      assert.equal(cancelOff.status, 403);
+      assert.equal(cancelOff.json.code, "backfill_auth_not_configured");
+    } finally {
+      serverOff.close();
+      storeOff.close();
+    }
+
+    // 2) With API-key enforcement enabled: unauthenticated -> 401, non-operator -> 403,
+    //    tenantId comes from authenticated principal, and cross-tenant cancel -> 403.
+    const store = new StreamStore(":memory:");
+    const rpc = new FakeBackfillRpc([], 200);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let paused = false;
+    rpc.onGetEvents = async () => {
+      if (!paused) {
+        paused = true;
+        await gate;
+      }
+    };
+    const manager = new BackfillManager({
+      store,
+      source: rpc,
+      decode: fakeDecode,
+      filters: [],
+      windowLedgers: 20,
+    });
+    const app = createApp(
+      store,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { enabled: true, adminToken: "backfill-admin-token" },
+      undefined,
+      undefined,
+      manager,
+    );
+    const now = Date.now();
+    const readKey = store.apiKeys.createKey(
+      {
+        tenantId: "tenant-a",
+        name: "reader",
+        scopes: ["streams:read"],
+      },
+      "test-admin",
+      now,
+    ).plaintext;
+    const opsA = store.apiKeys.createKey(
+      {
+        tenantId: "tenant-a",
+        name: "ops-a",
+        scopes: ["operator:admin"],
+      },
+      "test-admin",
+      now,
+    ).plaintext;
+    const opsB = store.apiKeys.createKey(
+      {
+        tenantId: "tenant-b",
+        name: "ops-b",
+        scopes: ["operator:admin"],
+      },
+      "test-admin",
+      now,
+    ).plaintext;
+    const server = app.listen(0);
+
+    try {
+      // Unauthenticated start & cancel -> 401
+      const unauthStart = await httpRequest(server, "POST", "/api/ingest/backfill", {
+        fromLedger: 10,
+        toLedger: 20,
+      });
+      assert.equal(unauthStart.status, 401);
+
+      const unauthCancel = await httpRequest(server, "POST", "/api/ingest/backfill/bf_any/cancel");
+      assert.equal(unauthCancel.status, 401);
+
+      // Insufficient scope (streams:read) -> 403
+      const forbiddenScope = await httpRequest(
+        server,
+        "POST",
+        "/api/ingest/backfill",
+        { fromLedger: 10, toLedger: 20 },
+        { "x-api-key": readKey },
+      );
+      assert.equal(forbiddenScope.status, 403);
+
+      // Spoofed tenantId differing from authenticated principal -> 403
+      const spoofedTenant = await httpRequest(
+        server,
+        "POST",
+        "/api/ingest/backfill",
+        { fromLedger: 10, toLedger: 20, tenantId: "tenant-b" },
+        { "x-api-key": opsA },
+      );
+      assert.equal(spoofedTenant.status, 403);
+      assert.equal(spoofedTenant.json.code, "tenant_mismatch");
+
+      // Authenticated operator:admin starts job bound to tenant-a
+      const started = await httpRequest(
+        server,
+        "POST",
+        "/api/ingest/backfill",
+        { fromLedger: 10, toLedger: 29 },
+        { "x-api-key": opsA },
+      );
+      assert.equal(started.status, 202);
+      assert.equal(started.json.tenantId, "tenant-a");
+      const jobId = started.json.id as string;
+
+      // Another tenant's operator cannot cancel tenant-a's job -> 403
+      const crossTenantCancel = await httpRequest(
+        server,
+        "POST",
+        `/api/ingest/backfill/${jobId}/cancel`,
+        undefined,
+        { "x-api-key": opsB },
+      );
+      assert.equal(crossTenantCancel.status, 403);
+      assert.equal(crossTenantCancel.json.code, "forbidden");
+
+      // Owning tenant's operator can cancel cleanly -> 200
+      const ownCancel = await httpRequest(
+        server,
+        "POST",
+        `/api/ingest/backfill/${jobId}/cancel`,
+        undefined,
+        { "x-api-key": opsA },
+      );
+      assert.equal(ownCancel.status, 200);
+      assert.equal(ownCancel.json.state, "cancelled");
+
+      release();
+      await manager.waitForJob(jobId);
     } finally {
       server.close();
       store.close();

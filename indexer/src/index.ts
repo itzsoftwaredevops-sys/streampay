@@ -629,16 +629,45 @@ export function createApp(
 
   // Resumable backfill progress API (issue #892): start bounded ledger-range
   // backfills, poll progress/ETA/gaps, list bounded history, and cancel.
-  app.post("/api/ingest/backfill", async (req, res) => {
+  // Operator surface: with API-key enforcement on, the scope map requires
+  // operator:admin; with enforcement off, mutating start/cancel routes fail
+  // closed (same pattern as requireRetentionOperator) instead of letting an
+  // unauthenticated caller start or cancel another tenant's backfill.
+  const backfillAuthEnforced = apiKeysApi !== undefined && apiKeysApi.enabled !== false;
+  const requireBackfillOperator: express.RequestHandler = (req, res, next) => {
+    if (backfillAuthEnforced && req.apiKeyPrincipal) return next();
+    return res.status(403).json({
+      code: "backfill_auth_not_configured",
+      error:
+        "backfill start/cancel routes require API-key enforcement: set INDEXER_API_KEYS_ENABLED=1 and present an operator:admin key",
+      required_scope: "operator:admin",
+    });
+  };
+
+  app.post("/api/ingest/backfill", requireBackfillOperator, async (req, res) => {
     if (!backfillManager) {
       return res.status(503).json({ error: "backfill not configured" });
     }
     const body = req.body ?? {};
     const fromLedger = Number(body.fromLedger);
     const toLedger = Number(body.toLedger);
-    const tenantId = typeof body.tenantId === "string" ? body.tenantId : undefined;
+    const principalTenantId = req.apiKeyPrincipal!.tenantId;
+    if (
+      typeof body.tenantId === "string" &&
+      body.tenantId.trim() !== "" &&
+      body.tenantId.trim() !== principalTenantId
+    ) {
+      return res.status(403).json({
+        error: "tenantId does not match authenticated operator principal",
+        code: "tenant_mismatch",
+      });
+    }
     try {
-      const status = await backfillManager.start({ fromLedger, toLedger, tenantId });
+      const status = await backfillManager.start({
+        fromLedger,
+        toLedger,
+        tenantId: principalTenantId,
+      });
       return res.status(202).json(status);
     } catch (err) {
       if (err instanceof BackfillValidationError) {
@@ -674,11 +703,23 @@ export function createApp(
     return status ? res.json(status) : res.status(404).json({ error: "backfill job not found" });
   });
 
-  app.post("/api/ingest/backfill/:id/cancel", (req, res) => {
+  app.post("/api/ingest/backfill/:id/cancel", requireBackfillOperator, (req, res) => {
     if (!backfillManager) {
       return res.status(503).json({ error: "backfill not configured" });
     }
-    const status = backfillManager.cancel(routeId(req));
+    const id = routeId(req);
+    const existing = backfillManager.getStatus(id);
+    if (!existing) {
+      return res.status(404).json({ error: "backfill job not found" });
+    }
+    const principalTenantId = req.apiKeyPrincipal!.tenantId;
+    if (existing.tenantId !== principalTenantId) {
+      return res.status(403).json({
+        error: "backfill job belongs to another tenant",
+        code: "forbidden",
+      });
+    }
+    const status = backfillManager.cancel(id);
     return status ? res.json(status) : res.status(404).json({ error: "backfill job not found" });
   });
 
